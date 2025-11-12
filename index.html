@@ -1,0 +1,942 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Shadows of the Wild: Canvas</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load Tone.js for soundscapes and effects -->
+    <script src="https://cdn.jsdelivr.net/npm/tone@14.7.58/build/Tone.min.js"></script>
+    <style>
+        /* Custom Survival Theme Styling */
+        @import url('https://fonts.googleapis.com/css2?family=Creepster&family=Inter:wght@400;700;900&display=swap');
+
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #1e1e1e; 
+            color: #d1d5db; 
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: flex-start;
+            padding: 20px;
+        }
+
+        .game-container {
+            width: 100%;
+            max-width: 1200px;
+            background-color: #2c2c2c;
+            border: 4px solid #4a4a4a;
+            box-shadow: 0 10px 20px rgba(0, 0, 0, 0.5);
+            border-radius: 12px;
+            padding: 20px;
+        }
+
+        .header-font {
+            font-family: 'Creepster', cursive;
+            color: #fca5a5;
+            text-shadow: 2px 2px 4px #000000;
+        }
+
+        .stat-bar {
+            height: 8px;
+            border-radius: 4px;
+            transition: width 0.3s ease-out;
+        }
+
+        .action-button {
+            padding: 8px 12px;
+            border-radius: 6px;
+            font-weight: bold;
+            transition: transform 0.1s;
+            box-shadow: 0 3px #1c1917;
+            border-bottom: none;
+            font-size: 0.875rem;
+        }
+
+        .action-button:active {
+            transform: translateY(1px);
+            box-shadow: 0 2px #1c1917;
+        }
+
+        .resource-card {
+            background-color: #383838;
+            border: 1px solid #4a4a4a;
+        }
+
+        /* Canvas Specifics */
+        #gameCanvas {
+            border: 2px solid #5a5a5a;
+            border-radius: 8px;
+        }
+    </style>
+</head>
+<body>
+
+<script>
+    // --- Utility Functions ---
+    // FIX: Moved getEl definition here to ensure it is defined before initGame calls it.
+    const getEl = (id) => document.getElementById(id);
+    
+    // Helper function to convert Hex to RGB
+    function hexToRgb(hex) {
+        const bigint = parseInt(hex.slice(1), 16);
+        const r = (bigint >> 16) & 255;
+        const g = (bigint >> 8) & 255;
+        const b = bigint & 255;
+        return [r, g, b];
+    }
+    
+    // Helper function to convert RGB back to Hex
+    function rgbToHex(r, g, b) {
+        return "#" + ((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1);
+    }
+    
+    // Interpolates between two hex colours based on ratio (0 to 1)
+    function interpolateColor(color1, color2, ratio) {
+        const [r1, g1, b1] = hexToRgb(color1);
+        const [r2, g2, b2] = hexToRgb(color2);
+        
+        const r = Math.round(r1 + (r2 - r1) * ratio);
+        const g = Math.round(g1 + (g2 - g1) * ratio);
+        const b = Math.round(b1 + (b2 - b1) * ratio);
+        
+        return rgbToHex(r, g, b);
+    }
+
+    // --- Configuration and State ---
+    const GAME_TICK_MS = 100;
+    const STAT_DRAIN_TICKS = 10; 
+    
+    const DAY_DURATION_TICKS = 200; 
+    const NIGHT_DURATION_TICKS = 100; 
+    const TRANSITION_TICKS = 20;
+
+    const DAY_COLOR = '#1f2937';
+    const NIGHT_COLOR = '#0d121c';
+
+    const CANVAS_SIZE = 600;
+    const RESOURCE_SIZE = 30;
+    const PLAYER_SIZE = 15;
+    const INTERACT_RADIUS = 50; 
+
+    // Tile Configuration
+    const TILE_SIZE = 40;
+    const MAP_DIM = CANVAS_SIZE / TILE_SIZE; 
+    const TILE_GRASS = 0;
+    const TILE_ROCK = 1;
+    const TILE_COLORS = {
+        [TILE_GRASS]: '#22543d',
+        [TILE_ROCK]: '#4b5563'
+    };
+    const TOOL_MAX_DURABILITY = 50;
+
+    let gameTickCount = 0;
+    let isDay = true;
+    let isGameOver = false;
+    let gameLoopInterval;
+    let gameMap = []; 
+
+    const stats = { health: 100, hunger: 100, sanity: 100 };
+    const inventory = { Wood: 0, Stone: 0, Berries: 0, Axe: 0, Pickaxe: 0, Fire: 0 };
+    // Tool Durability State
+    const toolDurability = { Axe: TOOL_MAX_DURABILITY, Pickaxe: TOOL_MAX_DURABILITY };
+    const consumables = { Berries: { hunger: 15, health: 0 } };
+
+    const craftingRecipes = [
+        { name: "Axe", cost: { Wood: 5, Stone: 2 }, icon: "🪓", requires: [], type: "tool" },
+        { name: "Pickaxe", cost: { Wood: 5, Stone: 5 }, icon: "⛏️", requires: [], type: "tool" },
+        { name: "Fire", cost: { Wood: 10 }, icon: "🔥", requires: [], type: "utility" },
+        // Repair Kits: specific recipes for clarity in UI/logic
+        { name: "Repair Axe", cost: { Wood: 3, Stone: 1 }, icon: "🛠️", requires: ["Axe"], repairTarget: "Axe", type: "repair" },
+        { name: "Repair Pickaxe", cost: { Wood: 3, Stone: 1 }, icon: "🛠️", requires: ["Pickaxe"], repairTarget: "Pickaxe", type: "repair" }
+    ];
+
+    // UPDATED: Added drawType to resources for custom canvas drawing
+    const resourceNodes = {
+        Wood: { base: 2, tool: "Axe", toolBonus: 3, icon: "🪵", validTiles: [TILE_GRASS], drawType: 'tree' },
+        Stone: { base: 2, tool: "Pickaxe", toolBonus: 3, icon: "🪨", validTiles: [TILE_ROCK], drawType: 'rock' },
+        Berries: { base: 3, tool: null, toolBonus: 0, icon: "🍓", validTiles: [TILE_GRASS], drawType: 'emoji' }
+    };
+
+    const player = { x: CANVAS_SIZE / 2, y: CANVAS_SIZE / 2, speed: 7, isMoving: false };
+    const keys = { w: false, a: false, s: false, d: false, e: false };
+    
+    let resources = [];
+    let canvas, ctx, logElement, timeElement;
+    
+    // --- Sound Logic ---
+    let fireSynth, gatherSynth, eatSynth;
+
+    function setupAudio() {
+        // Start the audio context on user interaction (handled by Tone.start in initGame)
+        
+        // Fire Sound (Subtle Low Noise)
+        fireSynth = new Tone.NoiseSynth({
+            noise: { type: 'pink' },
+            envelope: { attack: 0.1, decay: 0.2, sustain: 0.8, release: 1 }
+        }).toDestination();
+        fireSynth.volume.value = -18; // Very quiet
+
+        // Gathering Sound (Short metallic/wood hit)
+        gatherSynth = new Tone.MembraneSynth().toDestination();
+        gatherSynth.volume.value = -10;
+
+        // Eating Sound (Pluck/short soft tone)
+        eatSynth = new Tone.PluckSynth().toDestination();
+    }
+
+    function playSound(type, pitch = 'C4') {
+        if (Tone.context.state !== 'running') return;
+
+        switch (type) {
+            case 'gather':
+                gatherSynth.triggerAttackRelease(pitch, '16n');
+                break;
+            case 'eat':
+                eatSynth.triggerAttackRelease(pitch, '8n');
+                break;
+            case 'craft':
+                gatherSynth.triggerAttackRelease('G4', '8n');
+                gatherSynth.triggerAttackRelease('C5', '8n', Tone.now() + 0.1);
+                break;
+        }
+    }
+
+    function toggleFireSound(shouldPlay) {
+        if (shouldPlay && fireSynth.state !== 'started') {
+            fireSynth.start();
+            fireSynth.triggerAttack(0); // Start the noise
+        } else if (!shouldPlay && fireSynth.state === 'started') {
+            fireSynth.stop();
+        }
+    }
+
+    // --- Initialisation ---
+
+    function generateMapData() {
+        gameMap = [];
+        for (let i = 0; i < MAP_DIM; i++) {
+            gameMap[i] = [];
+            for (let j = 0; j < MAP_DIM; j++) {
+                gameMap[i][j] = Math.random() < 0.7 ? TILE_GRASS : TILE_ROCK;
+            }
+        }
+    }
+
+    function generateMap(count) {
+        const types = Object.keys(resourceNodes);
+        for (let i = 0; i < count; i++) {
+            const type = types[Math.floor(Math.random() * types.length)];
+            const node = resourceNodes[type];
+            
+            let tileX, tileY, tileType;
+            do {
+                tileX = Math.floor(Math.random() * MAP_DIM);
+                tileY = Math.floor(Math.random() * MAP_DIM);
+                tileType = gameMap[tileY][tileX];
+            } while (!node.validTiles.includes(tileType));
+
+            resources.push({
+                type: type,
+                x: tileX * TILE_SIZE + (TILE_SIZE / 2) - (RESOURCE_SIZE / 2),
+                y: tileY * TILE_SIZE + (TILE_SIZE / 2) - (RESOURCE_SIZE / 2),
+                icon: node.icon,
+                isDepleted: false
+            });
+        }
+    }
+
+    function initGame() {
+        canvas = getEl('gameCanvas');
+        ctx = canvas.getContext('2d');
+        logElement = getEl('game-log');
+        timeElement = getEl('time-display');
+        
+        canvas.width = CANVAS_SIZE;
+        canvas.height = CANVAS_SIZE;
+
+        generateMapData();
+        generateMap(25);
+        setupAudio();
+        Tone.start(); // Start audio on initial interaction/load
+
+        document.addEventListener('keydown', handleKeyDown);
+        document.addEventListener('keyup', handleKeyUp);
+
+        updateUI();
+        logMessage("Use WASD to move, and find a resource on the tile map to press 'E'!", 'text-green-400');
+
+        gameLoopInterval = setInterval(gameLoop, GAME_TICK_MS);
+    }
+
+    // --- Game Loop and Logic ---
+
+    function gameLoop() {
+        if (isGameOver) {
+            clearInterval(gameLoopInterval);
+            toggleFireSound(false);
+            return;
+        }
+
+        update();
+        draw();
+    }
+
+    function update() {
+        gameTickCount++;
+        const totalDuration = DAY_DURATION_TICKS + NIGHT_DURATION_TICKS;
+
+        // 1. Day/Night Cycle
+        const cyclePosition = gameTickCount % totalDuration;
+        const previousIsDay = isDay;
+
+        if (cyclePosition >= DAY_DURATION_TICKS) {
+            isDay = false;
+        } else {
+            isDay = true;
+        }
+
+        if (isDay !== previousIsDay) {
+            if (isDay) {
+                logMessage("The sun rises. It is day.", 'text-yellow-400');
+                if (resources.filter(r => r.isDepleted).length > 10) {
+                    generateMap(5);
+                    logMessage("New resources have appeared in the wilderness.", 'text-green-500');
+                }
+            } else {
+                logMessage("The shadows deepen. It is night.", 'text-blue-300');
+            }
+        }
+        
+        // 2. Player Movement
+        let dx = 0;
+        let dy = 0;
+        if (keys.w) dy -= 1;
+        if (keys.s) dy += 1;
+        if (keys.a) dx -= 1;
+        if (keys.d) dx += 1;
+
+        if (dx !== 0 || dy !== 0) {
+            player.isMoving = true;
+            const distance = Math.sqrt(dx * dx + dy * dy);
+            const factor = distance > 0 ? player.speed / distance : 0;
+            player.x += dx * factor;
+            player.y += dy * factor;
+        } else {
+            player.isMoving = false;
+        }
+
+        player.x = Math.max(0, Math.min(CANVAS_SIZE - PLAYER_SIZE, player.x));
+        player.y = Math.max(0, Math.min(CANVAS_SIZE - PLAYER_SIZE, player.y));
+        
+        // 3. Stat Degradation (Runs every 1 second)
+        if (gameTickCount % STAT_DRAIN_TICKS === 0) {
+            applyStatDegradation();
+        }
+
+        // 4. Resource Interaction (Only on 'E' key press)
+        if (keys.e) {
+            collectResourceAttempt();
+            keys.e = false; 
+        }
+
+        // 5. Soundscape Management
+        toggleFireSound(inventory.Fire === 1);
+
+        checkGameOver();
+        updateUI();
+    }
+
+    function getBackgroundColor() {
+        const totalDuration = DAY_DURATION_TICKS + NIGHT_DURATION_TICKS;
+        const cyclePosition = gameTickCount % totalDuration;
+        let ratio = 0;
+
+        if (cyclePosition < DAY_DURATION_TICKS) {
+            const start = DAY_DURATION_TICKS - TRANSITION_TICKS;
+            if (cyclePosition >= start) {
+                ratio = (cyclePosition - start) / TRANSITION_TICKS;
+            } else {
+                return DAY_COLOR;
+            }
+        } else {
+            const nightEndPos = totalDuration;
+            const nightStartPos = DAY_DURATION_TICKS;
+            const nightDuration = nightEndPos - nightStartPos;
+            
+            // Calculate position within night cycle (0 to NIGHT_DURATION_TICKS)
+            const posInNight = cyclePosition - nightStartPos;
+
+            // Start transitioning back to day at the very end of night
+            const startTransition = nightDuration - TRANSITION_TICKS;
+            if (posInNight >= startTransition) {
+                ratio = (posInNight - startTransition) / TRANSITION_TICKS;
+                return interpolateColor(NIGHT_COLOR, DAY_COLOR, ratio);
+            } else {
+                return NIGHT_COLOR;
+            }
+        }
+        
+        // Default transition (Day -> Night)
+        return interpolateColor(DAY_COLOR, NIGHT_COLOR, ratio);
+    }
+
+    function applyStatDegradation() {
+        stats.hunger -= 2;
+
+        if (!isDay && inventory.Fire === 0) {
+            stats.sanity -= 5;
+            stats.health -= 1; 
+            logMessage("The darkness is oppressive. Sanity loss is high.", 'text-indigo-400');
+        } else if (inventory.Fire === 1) {
+            stats.sanity = Math.min(100, stats.sanity + 2);
+            inventory.Wood--; // Consume fuel
+
+            if (inventory.Wood <= 0) {
+                inventory.Fire = 0;
+                logMessage("The fire has died out. Cold and fear creep back.", 'text-red-500');
+            }
+        } else if (isDay) {
+             stats.sanity = Math.min(100, stats.sanity + 1);
+        }
+
+        if (stats.hunger <= 0) {
+            stats.hunger = 0;
+            stats.health -= 5;
+            logMessage("Starvation is draining your health!", 'text-red-500');
+        }
+
+        for (const stat in stats) {
+            stats[stat] = Math.max(0, Math.min(100, stats[stat]));
+        }
+    }
+
+    function collectResourceAttempt() {
+        const playerCenterX = player.x + PLAYER_SIZE / 2;
+        const playerCenterY = player.y + PLAYER_SIZE / 2;
+        let collected = false;
+
+        for (let i = 0; i < resources.length; i++) {
+            const res = resources[i];
+            if (res.isDepleted) continue;
+
+            const resCenterX = res.x + RESOURCE_SIZE / 2;
+            const resCenterY = res.y + RESOURCE_SIZE / 2;
+
+            const distance = Math.sqrt(
+                Math.pow(playerCenterX - resCenterX, 2) + 
+                Math.pow(playerCenterY - resCenterY, 2)
+            );
+
+            if (distance <= INTERACT_RADIUS) {
+                gatherResource(res.type, i);
+                collected = true;
+                break;
+            }
+        }
+        if (!collected) {
+            logMessage("Nothing to collect nearby. Move closer to an icon.", 'text-gray-400');
+        }
+    }
+
+    function gatherResource(resourceName, index) {
+        const node = resourceNodes[resourceName];
+        let gained = node.base;
+
+        if (node.tool) {
+            const toolName = node.tool;
+            if (inventory[toolName] > 0 && toolDurability[toolName] > 0) {
+                // Use tool bonus and decrement durability
+                gained += node.toolBonus;
+                toolDurability[toolName]--;
+                playSound('gather', toolName === 'Axe' ? 'F4' : 'G#4');
+
+                if (toolDurability[toolName] === 0) {
+                    logMessage(`${toolName} broke! Craft a repair kit to fix it.`, 'text-red-400');
+                }
+                logMessage(`Used ${toolName} to gather ${gained} ${resourceName}. Durability: ${toolDurability[toolName]}/${TOOL_MAX_DURABILITY}`, 'text-green-400');
+            } else {
+                gained = Math.ceil(gained / 2); 
+                logMessage(`Gathered ${gained} ${resourceName} by hand. Tool is broken or missing!`, 'text-yellow-400');
+                playSound('gather', 'C3');
+            }
+        } else {
+             logMessage(`Picked ${gained} ${resourceName}.`, 'text-green-400');
+             playSound('gather', 'E5');
+        }
+        
+        inventory[resourceName] += gained;
+        
+        resources[index].isDepleted = true;
+        resources[index].x = -100; 
+
+        updateUI();
+    }
+
+    function checkGameOver() {
+        if (stats.health <= 0 || stats.sanity <= 0) {
+            isGameOver = true;
+            showMessage(`Game Over! Defeated by: ${stats.health <= 0 ? 'Exhaustion' : 'Madness'}.`, 'Restart');
+        }
+    }
+
+    // --- Drawing Functions ---
+
+    function draw() {
+        // 1. Draw Background (Smooth Transition)
+        ctx.fillStyle = getBackgroundColor();
+        ctx.fillRect(0, 0, CANVAS_SIZE, CANVAS_SIZE);
+
+        // 2. Draw Tiles
+        for (let i = 0; i < MAP_DIM; i++) {
+            for (let j = 0; j < MAP_DIM; j++) {
+                const tileType = gameMap[i][j];
+                ctx.fillStyle = TILE_COLORS[tileType];
+                const alpha = isDay ? 0.2 : 0.1;
+                ctx.globalAlpha = alpha;
+                ctx.fillRect(j * TILE_SIZE, i * TILE_SIZE, TILE_SIZE, TILE_SIZE);
+            }
+        }
+        ctx.globalAlpha = 1.0; 
+
+        // 3. Draw Resources
+        ctx.font = `${RESOURCE_SIZE}px sans-serif`; 
+        resources.forEach(res => {
+            if (!res.isDepleted) {
+                const node = resourceNodes[res.type];
+                const resCenterX = res.x + RESOURCE_SIZE / 2;
+                const resCenterY = res.y + RESOURCE_SIZE / 2;
+                
+                // Calculate distance for interaction highlight
+                const distance = Math.sqrt(
+                    Math.pow(player.x + PLAYER_SIZE/2 - resCenterX, 2) + 
+                    Math.pow(player.y + PLAYER_SIZE/2 - resCenterY, 2)
+                );
+                
+                // Highlight when in range
+                if (distance <= INTERACT_RADIUS) {
+                    ctx.fillStyle = 'rgba(255, 255, 0, 0.4)';
+                    ctx.beginPath();
+                    ctx.arc(resCenterX, resCenterY, RESOURCE_SIZE, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+
+                // Custom Drawing Logic for reliable graphics
+                if (node.drawType === 'tree') {
+                    // Simple tree drawing (Trunk and Foliage)
+                    ctx.fillStyle = '#8b4513'; // Trunk colour
+                    ctx.fillRect(resCenterX - 3, resCenterY + 5, 6, 10);
+                    ctx.fillStyle = '#22c55e'; // Foliage colour
+                    ctx.beginPath();
+                    ctx.arc(resCenterX, resCenterY - 5, 10, 0, Math.PI * 2);
+                    ctx.arc(resCenterX - 5, resCenterY + 5, 8, 0, Math.PI * 2);
+                    ctx.arc(resCenterX + 5, resCenterY + 5, 8, 0, Math.PI * 2);
+                    ctx.fill();
+                } else if (node.drawType === 'rock') {
+                    // Simple rock drawing
+                    ctx.fillStyle = '#78716c'; // Stone colour
+                    ctx.beginPath();
+                    ctx.moveTo(resCenterX - 10, resCenterY + 10);
+                    ctx.lineTo(resCenterX + 10, resCenterY + 10);
+                    ctx.lineTo(resCenterX + 5, resCenterY - 5);
+                    ctx.lineTo(resCenterX - 5, resCenterY - 5);
+                    ctx.closePath();
+                    ctx.fill();
+                } else {
+                    // Draw Emojis (e.g., Berries) as they usually work better
+                    ctx.fillText(res.icon, res.x, res.y + RESOURCE_SIZE);
+                }
+            }
+        });
+
+        // 4. Draw Player (Custom Sprite/Emoji)
+        const playerIcon = player.isMoving ? '🚶' : '🧍';
+        ctx.font = `${PLAYER_SIZE * 2}px 'Noto Color Emoji', 'Segoe UI Emoji', sans-serif`;
+        ctx.fillText(playerIcon, player.x - PLAYER_SIZE/2, player.y + PLAYER_SIZE + 5);
+
+        // 5. Firelight effect (Flicker and Light)
+        if (!isDay && inventory.Fire === 1) {
+            const flickerRadius = 150 + Math.random() * 10; 
+            const gradient = ctx.createRadialGradient(
+                player.x + PLAYER_SIZE / 2, 
+                player.y + PLAYER_SIZE / 2, 
+                PLAYER_SIZE / 2, 
+                player.x + PLAYER_SIZE / 2, 
+                player.y + PLAYER_SIZE / 2, 
+                flickerRadius
+            );
+            gradient.addColorStop(0, 'rgba(255, 120, 0, 0.7)'); 
+            gradient.addColorStop(1, getBackgroundColor().substring(0, 7) + '00'); 
+
+            ctx.fillStyle = gradient;
+            ctx.globalCompositeOperation = 'overlay'; 
+            ctx.fillRect(0, 0, CANVAS_SIZE, CANVAS_SIZE);
+            ctx.globalCompositeOperation = 'source-over'; 
+        }
+
+        // 6. Critical Stat Visual Feedback
+        const healthRatio = stats.health / 100;
+        const sanityRatio = stats.sanity / 100;
+
+        // Low Health (Red Vignette)
+        if (healthRatio <= 0.3) {
+            // Pulsating effect for health
+            const pulse = 0.3 * (1 - healthRatio) * (0.5 + 0.5 * Math.sin(Date.now() / 150)); 
+            ctx.fillStyle = `rgba(200, 0, 0, ${pulse})`;
+            ctx.fillRect(0, 0, CANVAS_SIZE, CANVAS_SIZE);
+        }
+
+        // Low Sanity (Desaturation/Monochromatic Overlay)
+        if (sanityRatio <= 0.2) {
+            // Apply a semi-transparent dark grey overlay to desaturate the world
+            const darkAlpha = 0.5 * (1 - sanityRatio / 0.2); // Ranging from 0 to 0.5
+            ctx.fillStyle = `rgba(30, 30, 30, ${darkAlpha})`;
+            ctx.fillRect(0, 0, CANVAS_SIZE, CANVAS_SIZE);
+        }
+    }
+
+
+    // --- Input Handlers (unchanged) ---
+
+    function handleKeyDown(e) {
+        if (isGameOver) return;
+        const key = e.key.toLowerCase();
+        if (key in keys) {
+            keys[key] = true;
+            e.preventDefault(); 
+        }
+    }
+
+    function handleKeyUp(e) {
+        if (isGameOver) return;
+        const key = e.key.toLowerCase();
+        if (key in keys) {
+            keys[key] = false;
+        }
+    }
+
+    // --- Player Actions (Crafting/Consuming) ---
+
+    function craftItem(recipeName) {
+        if (isGameOver) return;
+        
+        const recipe = craftingRecipes.find(r => r.name === recipeName);
+        if (!recipe) return;
+
+        let canCraft = true;
+        for (const material in recipe.cost) {
+            if (inventory[material] < recipe.cost[material]) {
+                canCraft = false;
+                logMessage(`Not enough ${material} to craft ${recipeName}.`, 'text-red-400');
+                break;
+            }
+        }
+
+        if (canCraft) {
+            // Consume materials
+            for (const material in recipe.cost) {
+                inventory[material] -= recipe.cost[material];
+            }
+
+            if (recipe.type === "tool") {
+                if (inventory[recipe.name] === 0) {
+                    inventory[recipe.name] = 1;
+                    toolDurability[recipe.name] = TOOL_MAX_DURABILITY; // Set full durability on new craft
+                    logMessage(`You crafted a new ${recipe.name}!`, 'text-green-400');
+                    playSound('craft');
+                } else {
+                    // Refund materials if trying to craft a duplicate permanent tool
+                    for (const material in recipe.cost) { inventory[material] += recipe.cost[material]; }
+                    logMessage(`You already have a ${recipe.name}.`, 'text-yellow-400');
+                }
+
+            } else if (recipe.type === "repair") {
+                const targetTool = recipe.repairTarget;
+                if (inventory[targetTool] > 0 && toolDurability[targetTool] < TOOL_MAX_DURABILITY) {
+                    toolDurability[targetTool] = TOOL_MAX_DURABILITY;
+                    logMessage(`${targetTool} repaired! Durability restored to full.`, 'text-green-400');
+                    playSound('craft');
+                } else {
+                    // Refund materials if tool doesn't need repair
+                    for (const material in recipe.cost) { inventory[material] += recipe.cost[material]; }
+                    logMessage(`${targetTool} does not need repairing (Durability: ${toolDurability[targetTool]}/${TOOL_MAX_DURABILITY}).`, 'text-yellow-400');
+                }
+            } else if (recipe.name === "Fire") {
+                if (inventory.Fire === 1) {
+                     for (const material in recipe.cost) { inventory[material] += recipe.cost[material]; }
+                    logMessage("The fire is already burning brightly.", 'text-yellow-400');
+                } else {
+                    inventory.Fire = 1;
+                    logMessage(`Fire lit! You are safe from the immediate darkness.`, 'text-green-400');
+                    playSound('craft');
+                }
+            }
+        }
+        updateUI();
+    }
+
+    function consumeItem(itemName) {
+        if (isGameOver) return;
+        
+        if (inventory[itemName] > 0) {
+            const effect = consumables[itemName];
+            inventory[itemName]--;
+            stats.hunger = Math.min(100, stats.hunger + effect.hunger);
+            stats.health = Math.min(100, stats.health + effect.health);
+            logMessage(`Ate the ${itemName}. Hunger restored!`, 'text-green-400');
+            playSound('eat', 'G5');
+        } else {
+            logMessage(`You have no ${itemName} to consume.`, 'text-red-400');
+        }
+        updateUI();
+    }
+
+
+    // --- UI Update Functions ---
+
+    function logMessage(message, colorClass = 'text-gray-300') {
+        const entry = document.createElement('p');
+        entry.className = `text-sm ${colorClass} italic transition ease-in duration-300 transform hover:scale-[1.01]`;
+        entry.innerHTML = `[${isDay ? 'DAY' : 'NIGHT'}] ${message}`;
+        logElement.prepend(entry);
+        while (logElement.children.length > 15) {
+            logElement.removeChild(logElement.lastChild);
+        }
+    }
+
+    function updateStatBar(id, value, color) {
+        const bar = getEl(id);
+        bar.style.width = `${value}%`;
+        bar.className = `stat-bar ${color}`;
+    }
+
+    function updateInventoryUI() {
+        const inventoryEl = getEl('inventory-display');
+        inventoryEl.innerHTML = '';
+        const items = ['Wood', 'Stone', 'Berries', 'Axe', 'Pickaxe', 'Fire'];
+
+        items.forEach(item => {
+            // Use the icon defined in resourceNodes or craftingRecipes
+            const resourceIcon = resourceNodes[item]?.icon;
+            const craftingIcon = craftingRecipes.find(r => r.name === item)?.icon;
+            const icon = resourceIcon || craftingIcon || '';
+            
+            if (inventory[item] > 0 || (item === 'Fire' && inventory.Fire === 1)) {
+                
+                let itemDisplay = `<div class="p-2 resource-card rounded flex justify-between items-center">
+                    <span class="text-xl">${icon}</span>
+                    <span class="ml-2 font-semibold">${item}</span>
+                    <span class="ml-auto">${inventory[item]}</span>
+                </div>`;
+
+                // Handle Tool Display with Durability
+                if (item === 'Axe' || item === 'Pickaxe') {
+                    const durability = toolDurability[item];
+                    const color = durability > 20 ? 'text-green-400' : durability > 0 ? 'text-yellow-400' : 'text-red-500';
+                    const status = durability > 0 ? `${durability}/${TOOL_MAX_DURABILITY}` : 'BROKEN';
+
+                    itemDisplay = `<div class="p-2 resource-card rounded flex justify-between items-center">
+                        <span class="text-xl">${icon}</span>
+                        <span class="ml-2 font-semibold">${item}</span>
+                        <span class="ml-auto ${color} text-sm font-mono">${status}</span>
+                    </div>`;
+                }
+                
+                if (consumables[item]) {
+                    itemDisplay = `<div class="flex items-center space-x-2 w-full">
+                        ${itemDisplay}
+                        <button onclick="consumeItem('${item}')" class="bg-yellow-600 hover:bg-yellow-700 text-white p-1 rounded-lg text-xs flex-shrink-0 action-button">Eat</button>
+                    </div>`;
+                }
+
+                if (item === 'Fire') {
+                    const status = inventory.Fire === 1 ? '🔥 BURNING' : '❌ OUT';
+                    const fuelInfo = inventory.Fire === 1 ? ` (Fuel: ${inventory.Wood})` : '';
+                    itemDisplay = `<div class="p-2 resource-card rounded flex justify-between items-center ${inventory.Fire === 1 ? 'bg-red-800' : ''}">
+                        <span class="text-xl">🔥</span>
+                        <span class="ml-2 font-semibold">Fire Pit</span>
+                        <span class="ml-auto text-sm">${status}${fuelInfo}</span>
+                    </div>`;
+                }
+                
+                const wrapper = document.createElement('div');
+                wrapper.innerHTML = itemDisplay;
+                inventoryEl.appendChild(wrapper.firstChild);
+            }
+        });
+    }
+
+    function updateCraftingUI() {
+        const craftingEl = getEl('crafting-display');
+        craftingEl.innerHTML = '';
+
+        craftingRecipes.forEach(recipe => {
+            const itemEl = document.createElement('div');
+            itemEl.className = 'p-3 resource-card rounded flex flex-col sm:flex-row justify-between items-start sm:items-center space-y-2 sm:space-y-0';
+
+            const costString = Object.entries(recipe.cost)
+                .map(([res, amount]) => `${amount} ${res.substring(0, 3)}`)
+                .join(', ');
+
+            let canCraft = true;
+            let buttonText = 'Craft';
+
+            // Check material cost
+             for (const material in recipe.cost) {
+                if (inventory[material] < recipe.cost[material]) {
+                    canCraft = false;
+                    break;
+                }
+            }
+            
+            // Check specific recipe constraints
+            if (recipe.name === 'Fire' && inventory.Fire === 1) {
+                canCraft = false;
+                buttonText = 'Burning';
+            } else if (recipe.type === 'tool') {
+                if (inventory[recipe.name] > 0) {
+                     canCraft = false;
+                     buttonText = 'Owned';
+                }
+            } else if (recipe.type === 'repair') {
+                const targetTool = recipe.repairTarget;
+                if (inventory[targetTool] === 0) {
+                    canCraft = false;
+                    buttonText = `No ${targetTool}`;
+                } else if (toolDurability[targetTool] === TOOL_MAX_DURABILITY) {
+                    canCraft = false;
+                    buttonText = 'Full Durability';
+                }
+            }
+
+            itemEl.innerHTML = `
+                <div>
+                    <span class="text-xl font-bold mr-2">${recipe.icon} ${recipe.name}</span>
+                    <span class="text-sm text-gray-400">(${costString})</span>
+                </div>
+                <button 
+                    onclick="craftItem('${recipe.name}')" 
+                    class="action-button text-sm w-full sm:w-auto ${canCraft ? 'bg-green-600 hover:bg-green-700' : 'bg-gray-500 cursor-not-allowed'}"
+                    ${canCraft ? '' : 'disabled'}
+                >
+                    ${buttonText}
+                </button>
+            `;
+            craftingEl.appendChild(itemEl);
+        });
+    }
+
+    function updateUI() {
+        updateStatBar('health-bar', stats.health, stats.health > 50 ? 'bg-red-500' : stats.health > 20 ? 'bg-yellow-500' : 'bg-red-800');
+        updateStatBar('hunger-bar', stats.hunger, stats.hunger > 50 ? 'bg-orange-500' : stats.hunger > 20 ? 'bg-yellow-500' : 'bg-red-800');
+        updateStatBar('sanity-bar', stats.sanity, stats.sanity > 50 ? 'bg-indigo-500' : stats.sanity > 20 ? 'bg-yellow-500' : 'bg-red-800');
+
+        timeElement.textContent = isDay ? '☀️ Day' : '🌙 Night';
+        timeElement.className = `text-3xl font-bold ${isDay ? 'text-yellow-400' : 'text-blue-300'}`;
+
+        updateInventoryUI();
+        updateCraftingUI();
+    }
+
+    function showMessage(message, buttonText) {
+        const modal = getEl('modal');
+        const modalMessage = getEl('modal-message');
+        const modalButton = getEl('modal-button');
+
+        modalMessage.textContent = message;
+        modalButton.textContent = buttonText;
+        modalButton.onclick = () => window.location.reload(); 
+
+        modal.classList.remove('hidden');
+    }
+
+    window.onload = initGame;
+</script>
+
+<div id="game-container" class="game-container">
+    <h1 class="text-5xl text-center header-font mb-6">Shadows of the Wild: Canvas</h1>
+
+    <div class="grid grid-cols-1 lg:grid-cols-5 gap-6">
+
+        <!-- Column 1: Canvas & Controls -->
+        <div class="lg:col-span-3 space-y-4">
+            <div class="flex justify-between items-center p-3 bg-black bg-opacity-40 rounded-lg">
+                 <div id="time-display" class="text-3xl font-bold">☀️ Day</div>
+                 <div class="text-sm italic text-gray-300">Controls: **WASD** to Move, **E** to Interact/Collect</div>
+            </div>
+            
+            <canvas id="gameCanvas" class="w-full h-auto block"></canvas>
+
+            <!-- Game Log -->
+            <div class="p-4 rounded-lg bg-black bg-opacity-30 h-40 overflow-y-scroll">
+                <h2 class="text-xl font-semibold mb-2 text-yellow-400">Game Log 📜</h2>
+                <div id="game-log" class="space-y-1">
+                    <!-- Log entries appear here -->
+                </div>
+            </div>
+        </div>
+
+        <!-- Column 2: HUD Panels (Stats, Inventory, Crafting) -->
+        <div class="lg:col-span-2 space-y-6">
+            
+            <!-- Stats Panel -->
+            <div class="p-4 rounded-lg bg-black bg-opacity-30">
+                <h2 class="text-2xl font-semibold mb-4 text-white">Survivor Stats</h2>
+                <div class="space-y-3">
+                    <!-- Health -->
+                    <div class="flex items-center space-x-2">
+                        <span class="font-semibold text-red-500 w-16">❤️ Health</span>
+                        <div class="flex-1 h-2 rounded-full bg-gray-600">
+                            <div id="health-bar" class="stat-bar bg-red-500" style="width: 100%;"></div>
+                        </div>
+                    </div>
+                    <!-- Hunger -->
+                    <div class="flex items-center space-x-2">
+                        <span class="font-semibold text-orange-500 w-16">🍔 Hunger</span>
+                        <div class="flex-1 h-2 rounded-full bg-gray-600">
+                            <div id="hunger-bar" class="stat-bar bg-orange-500" style="width: 100%;"></div>
+                        </div>
+                    </div>
+                    <!-- Sanity -->
+                    <div class="flex items-center space-x-2">
+                        <span class="font-semibold text-indigo-500 w-16">🧠 Sanity</span>
+                        <div class="flex-1 h-2 rounded-full bg-gray-600">
+                            <div id="sanity-bar" class="stat-bar bg-indigo-500" style="width: 100%;"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Inventory -->
+            <div class="p-4 rounded-lg bg-black bg-opacity-30">
+                <h2 class="text-2xl font-semibold mb-4 text-white">Inventory 🎒</h2>
+                <div id="inventory-display" class="space-y-2">
+                    <p class="text-sm text-gray-400">Collect resources in the map to fill your bag.</p>
+                </div>
+            </div>
+
+            <!-- Crafting -->
+            <div class="p-4 rounded-lg bg-black bg-opacity-30">
+                <h2 class="text-2xl font-semibold mb-4 text-cyan-400">Crafting Bench 🔨</h2>
+                <div id="crafting-display" class="space-y-3">
+                    <!-- Crafting recipes appear here -->
+                </div>
+            </div>
+        </div>
+    </div>
+
+</div>
+
+<!-- Custom Modal for Game Over / Messages -->
+<div id="modal" class="hidden fixed inset-0 bg-black bg-opacity-70 z-50 flex items-center justify-center">
+    <div class="bg-red-900 border-4 border-red-500 rounded-lg p-8 w-11/12 max-w-sm text-center shadow-2xl">
+        <h2 class="text-4xl header-font text-red-300 mb-4">The End</h2>
+        <p id="modal-message" class="text-lg text-white mb-6">You have succumbed to the wild.</p>
+        <button id="modal-button" class="action-button bg-red-600 hover:bg-red-700 text-white text-lg w-full">Restart</button>
+    </div>
+</div>
+
+</body>
+</html>
